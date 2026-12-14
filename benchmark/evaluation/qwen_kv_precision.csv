@@ -1,0 +1,15 @@
+kv,context_tokens,run,prompt_tokens,generated_tokens,kv_cache_bytes,persistent_bytes,peak_cpu_buffer_bytes,peak_rss_bytes,decode_ms_per_token,text
+fp32,1024,1,28,17,25165824,1013231360,1015596800,1071595520,168.8830625,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,1024,1,28,17,12582912,1000648448,1003013888,1067012096,209.4826875,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,1024,2,28,17,12582912,1000648448,1003013888,1067057152,224.6261875,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+fp32,1024,2,28,17,25165824,1013231360,1015596800,1071595520,181.5401875,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+fp32,1024,3,28,17,25165824,1013231360,1015596800,1071595520,165.35275,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,1024,3,28,17,12582912,1000648448,1003013888,1067343872,163.019875,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,1024,4,28,17,12582912,1000648448,1003013888,1067606016,190.0834375,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+fp32,1024,4,28,17,25165824,1013231360,1015596800,1071595520,198.589375,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+fp32,1024,5,28,17,25165824,1013231360,1015596800,1071673344,166.806625,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,1024,5,28,17,12582912,1000648448,1003013888,1067208704,222.320625,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+fp32,8192,1,28,17,201326592,1189392128,1191757568,1247518720,219.519625,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,8192,1,28,17,100663296,1088728832,1091094272,1147293696,240.9170625,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+fp32,32768,1,28,17,805306368,1793371904,1795737344,1863405568,266.14425,A cache is a temporary storage device that stores frequently accessed data to improve performance.
+bf16,32768,1,28,17,402653184,1390718720,1393084160,1452560384,200.90925,A cache is a temporary storage device that stores frequently accessed data to improve performance.

@@ -91,12 +91,12 @@ uint64_t align64(uint64_t offset){
     return (offset + 63) / 64 * 64;
 }
 
-std::vector<Spec> tiny_specs(){
+std::vector<Spec> tiny_specs(size_t vocab_size){
     const size_t hidden = 4;
     const size_t intermediate = 8;
     const size_t kv_size = 2;
     return {
-        {"model.embed_tokens.weight", {16, hidden}},
+        {"model.embed_tokens.weight", {vocab_size, hidden}},
         {"model.layers.0.input_layernorm.weight", {hidden}},
         {"model.layers.0.self_attn.q_proj.weight", {hidden, hidden}},
         {"model.layers.0.self_attn.q_proj.bias", {hidden}},
@@ -113,13 +113,13 @@ std::vector<Spec> tiny_specs(){
     };
 }
 
-std::filesystem::path write_package(const std::string& name, Mutation mutation){
+std::filesystem::path write_package(const std::string& name, Mutation mutation, size_t vocab_size = 16){
     const std::filesystem::path directory =
         std::filesystem::temp_directory_path() / ("tinyinfer_qwen_" + name);
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);
 
-    std::vector<Spec> specs = tiny_specs();
+    std::vector<Spec> specs = tiny_specs(vocab_size);
     std::ofstream weights(directory / "weights.bin", std::ios::binary);
     uint64_t offset = 0;
     for(size_t i = 0; i < specs.size(); i++){
@@ -157,7 +157,7 @@ std::filesystem::path write_package(const std::string& name, Mutation mutation){
              << "tie_word_embeddings "
              << (mutation == Mutation::UntiedEmbedding ? 0 : 1) << "\n"
              << "alignment 64\n"
-             << "vocab_size 16\n"
+             << "vocab_size " << vocab_size << '\n'
              << "hidden_size 4\n"
              << "intermediate_size 8\n"
              << "num_layers 1\n"
@@ -234,6 +234,36 @@ void test_inspects_without_loading_weights(){
         "inspection does not allocate weight storage"
     );
 
+    std::filesystem::remove_all(manifest.parent_path());
+}
+
+void test_request_peak(){
+    const auto manifest = write_package("peak", Mutation::None, 128);
+    const Qwen2ModelInfo info = inspect_qwen2_model(manifest);
+    const auto single = plan_qwen2_memory(info.config, info.weight_bytes, 1, default_kv_dtype, 1);
+    const auto short_prompt = plan_qwen2_memory(info.config, info.weight_bytes, 8, default_kv_dtype, 1);
+    const auto long_prompt = plan_qwen2_memory(info.config, info.weight_bytes, 8, DataType::Float32, 8);
+    const Qwen2Model model = load_qwen2_model(manifest);
+    const int64_t prompt[]{1, 2, 3, 4, 5, 6, 7, 8};
+    {
+        Qwen2Decoder decoder(model, 1);
+        (void)decoder.prefill({prompt, 1});
+        expect(single.decode_temp_bytes == 0, "no Decode for one output token");
+        expect(cpu_buffer_stats().peak_bytes == single.peak_bytes(), "logit projection peak");
+    }
+    {
+        Qwen2Decoder decoder(model, 8);
+        Tensor logits = decoder.prefill({prompt, 1});
+        expect(cpu_buffer_stats().peak_bytes == short_prompt.persistent_bytes() + short_prompt.prefill_temp_bytes,
+               "short Prefill peak");
+        logits = decoder.decode(2);
+        expect(cpu_buffer_stats().peak_bytes == short_prompt.peak_bytes(), "Decode with previous logits");
+    }
+    {
+        Qwen2Decoder decoder(model, 8, 1, DataType::Float32);
+        (void)decoder.prefill(prompt);
+        expect(cpu_buffer_stats().peak_bytes == long_prompt.peak_bytes(), "MLP peak");
+    }
     std::filesystem::remove_all(manifest.parent_path());
 }
 
@@ -317,6 +347,18 @@ void test_memory_plan(){
 
     expect(cpu_buffer_stats().live_bytes == model.weight_bytes, "decoder releases KV storage");
 
+    const auto fp32 = DataType::Float32;
+    const Qwen2MemoryPlan full = plan_qwen2_memory(model.config, model.weight_bytes, 4, fp32);
+    expect(plan.kv_cache_bytes * 2 == full.kv_cache_bytes, "BF16 halves KV storage");
+    expect(fit_qwen2_context(model.config, model.weight_bytes, full.persistent_bytes()) == 8,
+           "same budget holds twice as many BF16 slots");
+    expect(fit_qwen2_context(model.config, model.weight_bytes, full.persistent_bytes() - 1, fp32) == 3,
+           "FP32 budget rounds down to whole tokens");
+    {
+        Qwen2Decoder decoder(model, 4, 1, fp32);
+        expect(decoder.kv_cache_bytes() == full.kv_cache_bytes, "FP32 allocation matches plan");
+    }
+
     expect_throw(
         [&](){ (void)plan_qwen2_memory(model.config, model.weight_bytes, 0); },
         "capacity"
@@ -328,6 +370,10 @@ void test_memory_plan(){
     expect_throw(
         [&](){ (void)plan_qwen2_memory(model.config, 0, 4); },
         "weights"
+    );
+    expect_throw(
+        [&](){ (void)plan_qwen2_memory(model.config, model.weight_bytes, 4, fp32, 5); },
+        "capacity"
     );
 
     std::filesystem::remove_all(manifest.parent_path());
@@ -459,6 +505,8 @@ void test_greedy_generation_stops_and_resets(){
 
 int main(){
     try{
+        // CpuBuffer records a process-wide high-water mark.
+        test_request_peak();
         test_expect_close_rejects_non_finite();
         test_inspects_without_loading_weights();
         test_loads_valid_package();

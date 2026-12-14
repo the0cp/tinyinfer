@@ -74,7 +74,7 @@ float run_cached(
     const Tensor& values,
     size_t prompt_tokens
 ){
-    ContiguousKvCache cache({keys.shape()[0], keys.shape()[1], keys.shape()[2]});
+    ContiguousKvCache cache({keys.shape()[0], keys.shape()[1], keys.shape()[2], DataType::Float32});
     Tensor output = attention_prefill(
         token_view(queries, 0, prompt_tokens),
         token_view(keys, 0, prompt_tokens),

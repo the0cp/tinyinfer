@@ -30,35 +30,20 @@ constexpr std::string_view system_prompt = "You are a helpful assistant.";
 constexpr size_t default_max_new_tokens = 1024;
 constexpr size_t bytes_per_mib = 1024 * 1024;
 
-size_t parse_max_new_tokens(std::string_view text){
+size_t parse_positive(std::string_view text, const char* name){
     size_t value = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
 
     if(error != std::errc{} || end != text.data() + text.size() || value == 0){
-        throw std::invalid_argument("max-new-tokens must be a positive integer.");
-    }
-    return value;
-}
-
-size_t parse_max_context_tokens(std::string_view text){
-    size_t value = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-
-    if(error != std::errc{} || end != text.data() + text.size() || value == 0){
-        throw std::invalid_argument("max-context-tokens must be a positive integer.");
+        throw std::invalid_argument(std::string(name) + " must be a positive integer.");
     }
     return value;
 }
 
 size_t parse_memory_budget(std::string_view text){
-    size_t value = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-
-    if(
-        error != std::errc{} || end != text.data() + text.size() || value == 0 ||
-        value > std::numeric_limits<size_t>::max() / bytes_per_mib
-    ){
-        throw std::invalid_argument("persistent-memory-mib must be a positive integer.");
+    const size_t value = parse_positive(text, "Memory budget in MiB");
+    if(value > std::numeric_limits<size_t>::max() / bytes_per_mib){
+        throw std::invalid_argument("Memory budget is too large.");
     }
     return value * bytes_per_mib;
 }
@@ -68,9 +53,17 @@ int64_t argmax(const tinyinfer::Tensor& logits){
     return static_cast<int64_t>(std::max_element(begin, begin + logits.numel()) - begin);
 }
 
+void print_workspace(const tinyinfer::Qwen2MemoryPlan& plan){
+    std::cout << "prefill_temp_bytes=" << plan.prefill_temp_bytes << '\n'
+              << "decode_temp_bytes=" << plan.decode_temp_bytes << '\n'
+              << "planned_peak_cpu_buffer_bytes=" << plan.peak_bytes() << '\n';
+}
+
 int inspect_qwen(
     const std::filesystem::path& model_directory,
-    size_t max_context_tokens
+    size_t max_context_tokens,
+    tinyinfer::DataType kv_dtype,
+    size_t prompt_tokens
 ){
     const tinyinfer::Qwen2ModelInfo info = tinyinfer::inspect_qwen2_model(
         model_directory / "model.tiq"
@@ -78,21 +71,29 @@ int inspect_qwen(
     const tinyinfer::Qwen2MemoryPlan memory = tinyinfer::plan_qwen2_memory(
         info.config,
         info.weight_bytes,
-        max_context_tokens
+        max_context_tokens,
+        kv_dtype,
+        prompt_tokens
     );
 
     std::cout << "model_id=" << info.model_id << '\n'
               << "model_max_context_tokens=" << info.config.max_position_embeddings << '\n'
+              << "kv_dtype=" << tinyinfer::data_type_name(kv_dtype) << '\n'
               << "max_context_tokens=" << max_context_tokens << '\n'
               << "weight_bytes=" << memory.weight_bytes << '\n'
               << "kv_cache_bytes=" << memory.kv_cache_bytes << '\n'
               << "persistent_bytes=" << memory.persistent_bytes() << '\n';
+    if(prompt_tokens){
+        std::cout << "prompt_tokens=" << prompt_tokens << '\n';
+        print_workspace(memory);
+    }
     return 0;
 }
 
 int fit_qwen(
     const std::filesystem::path& model_directory,
-    size_t persistent_budget_bytes
+    size_t persistent_budget_bytes,
+    tinyinfer::DataType kv_dtype
 ){
     const tinyinfer::Qwen2ModelInfo info = tinyinfer::inspect_qwen2_model(
         model_directory / "model.tiq"
@@ -100,14 +101,16 @@ int fit_qwen(
     const size_t max_context_tokens = tinyinfer::fit_qwen2_context(
         info.config,
         info.weight_bytes,
-        persistent_budget_bytes
+        persistent_budget_bytes,
+        kv_dtype
     );
     const tinyinfer::Qwen2MemoryPlan memory = max_context_tokens == 0
         ? tinyinfer::Qwen2MemoryPlan{info.weight_bytes, 0}
         : tinyinfer::plan_qwen2_memory(
               info.config,
               info.weight_bytes,
-              max_context_tokens
+              max_context_tokens,
+              kv_dtype
           );
     const size_t unused_bytes = persistent_budget_bytes > memory.persistent_bytes()
         ? persistent_budget_bytes - memory.persistent_bytes()
@@ -115,6 +118,7 @@ int fit_qwen(
 
     std::cout << "model_id=" << info.model_id << '\n'
               << "persistent_budget_bytes=" << persistent_budget_bytes << '\n'
+              << "kv_dtype=" << tinyinfer::data_type_name(kv_dtype) << '\n'
               << "fits=" << (max_context_tokens == 0 ? "false" : "true") << '\n'
               << "max_context_tokens=" << max_context_tokens << '\n'
               << "weight_bytes=" << memory.weight_bytes << '\n'
@@ -209,7 +213,9 @@ int generate(
     const std::filesystem::path& model_directory,
     std::string_view user_prompt,
     size_t max_new_tokens,
-    std::optional<size_t> persistent_budget_bytes
+    std::optional<size_t> persistent_budget_bytes,
+    std::optional<size_t> peak_budget_bytes,
+    tinyinfer::DataType kv_dtype
 ){
     tinyinfer::Qwen2Tokenizer tokenizer = tinyinfer::load_qwen2_tokenizer(model_directory / "tokenizer.json");
     const std::vector<int64_t> prompt = tokenizer.encode(tinyinfer::qwen2_chat_prompt(system_prompt, user_prompt));
@@ -225,23 +231,34 @@ int generate(
     }
 
     const size_t capacity = prompt.size() + cached_gened_tokens;
-    if(persistent_budget_bytes){
-        const size_t limit = tinyinfer::fit_qwen2_context(info.config, info.weight_bytes, *persistent_budget_bytes);
-        if(capacity > limit){
-            const size_t available = prompt.size() > limit ? 0 : limit - prompt.size() + 1;
-            throw std::length_error(
-                "Persistent memory budget exceeded. prompt_tokens=" + std::to_string(prompt.size()) +
-                " max_context_tokens=" + std::to_string(limit) +
-                " max_new_tokens=" + std::to_string(available)
-            );
-        }
+    const auto plan = tinyinfer::plan_qwen2_memory(
+        info.config, info.weight_bytes, capacity, kv_dtype, prompt.size()
+    );
+    if(persistent_budget_bytes && plan.persistent_bytes() > *persistent_budget_bytes){
+        const size_t limit = tinyinfer::fit_qwen2_context(info.config, info.weight_bytes, *persistent_budget_bytes, kv_dtype);
+        const size_t available = prompt.size() > limit ? 0 : limit - prompt.size() + 1;
+        throw std::length_error(
+            "Persistent memory budget exceeded. prompt_tokens=" + std::to_string(prompt.size()) +
+            " max_context_tokens=" + std::to_string(limit) +
+            " max_new_tokens=" + std::to_string(available)
+        );
+    }
+
+    if(peak_budget_bytes && plan.peak_bytes() > *peak_budget_bytes){
+        throw std::length_error(
+            "CpuBuffer peak budget exceeded. prompt_tokens=" + std::to_string(prompt.size()) +
+            " persistent_bytes=" + std::to_string(plan.persistent_bytes()) +
+            " prefill_temp_bytes=" + std::to_string(plan.prefill_temp_bytes) +
+            " planned_peak_cpu_buffer_bytes=" + std::to_string(plan.peak_bytes()) +
+            " budget_bytes=" + std::to_string(*peak_budget_bytes)
+        );
     }
 
     tinyinfer::Qwen2Model model = tinyinfer::load_qwen2_model(manifest);
     const int64_t eos_token_id = model.config.eos_token_id;
     const size_t cpu_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
     const size_t weight_bytes = model.weight_bytes;
-    tinyinfer::Qwen2Decoder decoder(std::move(model), capacity, cpu_threads);
+    tinyinfer::Qwen2Decoder decoder(std::move(model), capacity, cpu_threads, kv_dtype);
     const tinyinfer::Qwen2MemoryPlan memory{weight_bytes, decoder.kv_cache_bytes()};
 
     std::vector<int64_t> generated;
@@ -255,6 +272,7 @@ int generate(
     const Clock::time_point prefill_start = Clock::now();
     tinyinfer::Tensor logits = decoder.prefill(prompt);
     prefill_time = Clock::now() - prefill_start;
+    const size_t prefill_peak = tinyinfer::cpu_buffer_stats().peak_bytes;
 
     for(size_t step = 0; step < max_new_tokens; step++){
         // Get the token with the highest logit value
@@ -288,19 +306,22 @@ int generate(
               << "decode_ms=" << decode_ms << '\n'
               << "decode_tokens_per_second=" << decode_tokens_ps << '\n'
               << "generated_tokens_per_second=" << gened_tokens_ps << '\n'
+              << "kv_dtype=" << tinyinfer::data_type_name(kv_dtype) << '\n'
               << "weight_bytes=" << memory.weight_bytes << '\n'
               << "kv_cache_bytes=" << memory.kv_cache_bytes << '\n'
               << "persistent_bytes=" << memory.persistent_bytes() << '\n'
+              << "prefill_peak_cpu_buffer_bytes=" << prefill_peak << '\n'
               << "peak_cpu_buffer_bytes=" << memory_stats.peak_bytes << '\n';
+    print_workspace(plan);
     return 0;
 }
 
 void print_usage(std::ostream& stream){
     stream << "Usage:\n" 
     << "  tinyinfer run <model.ti> <input.f32>\n" 
-    << "  tinyinfer inspect <model-directory> <max-context-tokens>\n" 
-    << "  tinyinfer fit <model-directory> <persistent-memory-mib>\n" 
-    << "  tinyinfer generate <model-directory> <prompt> [max-new-tokens] [--persistent-mib <MiB>]\n";
+    << "  tinyinfer inspect <model-directory> <max-context-tokens> [--prompt-tokens <N>] [--kv bf16|fp32]\n"
+    << "  tinyinfer fit <model-directory> <persistent-memory-mib> [--kv bf16|fp32]\n"
+    << "  tinyinfer generate <model-directory> <prompt> [max-new-tokens] [--persistent-mib <MiB>] [--peak-mib <MiB>] [--kv bf16|fp32]\n";
 }
 
 }
@@ -316,34 +337,51 @@ int main(int argc, char** argv){
             return run_graph(argv[2], argv[3]);
         }
 
-        if(argc == 4 && std::string_view(argv[1]) == "inspect"){
-            const size_t max_context_tokens = parse_max_context_tokens(argv[3]);
-            return inspect_qwen(argv[2], max_context_tokens);
-        }
-
-        if(argc == 4 && std::string_view(argv[1]) == "fit"){
-            const size_t persistent_budget_bytes = parse_memory_budget(argv[3]);
-            return fit_qwen(argv[2], persistent_budget_bytes);
-        }
-
-        if(argc < 4 || argc > 7 || std::string_view(argv[1]) != "generate"){
+        const std::string_view command = argc > 1 ? argv[1] : "";
+        if(argc < 4 || (command != "inspect" && command != "fit" && command != "generate")){
             print_usage(std::cerr);
             return 2;
         }
 
-        const bool has_max = argc > 4 && std::string_view(argv[4]) != "--persistent-mib";
-        const size_t max_new_tokens = has_max ? parse_max_new_tokens(argv[4]) : default_max_new_tokens;
-        const int option = has_max ? 5 : 4;
+        const bool has_max = command == "generate" && argc > 4 && !std::string_view(argv[4]).starts_with("--");
+        std::optional<tinyinfer::DataType> kv;
         std::optional<size_t> persistent_budget_bytes;
-        if(argc > option){
-            if(argc != option + 2 || std::string_view(argv[option]) != "--persistent-mib"){
+        std::optional<size_t> peak_budget_bytes;
+        size_t prompt_tokens = 0;
+        for(int i = has_max ? 5 : 4; i < argc; i += 2){
+            const std::string_view option = argv[i];
+            if(i + 1 == argc){
                 print_usage(std::cerr);
                 return 2;
             }
-            persistent_budget_bytes = parse_memory_budget(argv[option + 1]);
+            const std::string_view value = argv[i + 1];
+            if(option == "--kv" && !kv){
+                if(value != "fp32" && value != "bf16"){
+                    throw std::invalid_argument("--kv must be fp32 or bf16.");
+                }
+                kv = value == "bf16" ? tinyinfer::DataType::BFloat16 : tinyinfer::DataType::Float32;
+            }else if(command == "generate" && option == "--persistent-mib" && !persistent_budget_bytes){
+                persistent_budget_bytes = parse_memory_budget(value);
+            }else if(command == "generate" && option == "--peak-mib" && !peak_budget_bytes){
+                peak_budget_bytes = parse_memory_budget(value);
+            }else if(command == "inspect" && option == "--prompt-tokens" && !prompt_tokens){
+                prompt_tokens = parse_positive(value, "prompt-tokens");
+            }else{
+                print_usage(std::cerr);
+                return 2;
+            }
         }
 
-        return generate(argv[2], argv[3], max_new_tokens, persistent_budget_bytes);
+        const auto kv_dtype = kv.value_or(tinyinfer::default_kv_dtype);
+        if(command == "inspect"){
+            return inspect_qwen(argv[2], parse_positive(argv[3], "max-context-tokens"), kv_dtype, prompt_tokens);
+        }
+        if(command == "fit"){
+            return fit_qwen(argv[2], parse_memory_budget(argv[3]), kv_dtype);
+        }
+
+        const size_t max_new_tokens = has_max ? parse_positive(argv[4], "max-new-tokens") : default_max_new_tokens;
+        return generate(argv[2], argv[3], max_new_tokens, persistent_budget_bytes, peak_budget_bytes, kv_dtype);
     }catch(const std::exception& error){
         std::cerr << "tinyinfer: " << error.what() << '\n';
         return 1;

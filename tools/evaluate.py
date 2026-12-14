@@ -86,6 +86,15 @@ def parse_args() -> argparse.Namespace:
         help="copy rendered PNG and SVG files to this directory",
     )
     parser.add_argument("--qwen-runs", type=int, default=5)
+    experiments = parser.add_mutually_exclusive_group()
+    experiments.add_argument(
+        "--compare-kv", action="store_true",
+        help="only compare Qwen FP32 and BF16 KV storage, Decode and reference errors",
+    )
+    experiments.add_argument(
+        "--prefill-memory", action="store_true",
+        help="check Qwen peak budgets at fixed capacity with increasing prompt lengths",
+    )
     parser.add_argument(
         "--max-new-tokens",
         "--generated-tokens",
@@ -291,6 +300,33 @@ def eval_fashion(
     }
 
 
+def check_layers(
+    model_dir: Path, checker: Path, *options: str
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    check = run(
+        checker,
+        model_dir / "model.tiq",
+        model_dir / "tokenizer.json",
+        model_dir / "model_case.bin",
+        *options,
+    )
+    metrics_text, summary = check.split("layer_metrics_begin\n", maxsplit=1)[1].split(
+        "layer_metrics_end\n",
+        maxsplit=1,
+    )
+    layer_metrics = [
+        {
+            "phase": row["phase"],
+            "stage": row["stage"],
+            "max_abs_error": float(row["max_abs_error"]),
+            "mean_abs_error": float(row["mean_abs_error"]),
+            "cosine_similarity": float(row["cosine_similarity"]),
+        }
+        for row in csv_output(metrics_text)
+    ]
+    return layer_metrics, values(summary)
+
+
 def eval_qwen(
     model_dir: Path,
     checker: Path,
@@ -313,26 +349,7 @@ def eval_qwen(
             + ". Run the Qwen preparation commands in README.md."
         )
 
-    check = run(
-        checker,
-        model_dir / "model.tiq",
-        model_dir / "tokenizer.json",
-        model_dir / "model_case.bin",
-    )
-    metrics_text = check.split("layer_metrics_begin\n", maxsplit=1)[1].split(
-        "layer_metrics_end\n",
-        maxsplit=1,
-    )[0]
-    layer_metrics = [
-        {
-            "phase": row["phase"],
-            "stage": row["stage"],
-            "max_abs_error": float(row["max_abs_error"]),
-            "mean_abs_error": float(row["mean_abs_error"]),
-            "cosine_similarity": float(row["cosine_similarity"]),
-        }
-        for row in csv_output(metrics_text)
-    ]
+    layer_metrics, _ = check_layers(model_dir, checker, "--kv", "fp32")
     correctness = [
         {
             "step": 0 if row["phase"] == "prefill" else int(row["phase"][7:]),
@@ -475,6 +492,115 @@ def eval_qwen_memory(model_dir: Path, tinyinfer: Path) -> list[dict[str, object]
     return rows
 
 
+def eval_prefill(model_dir: Path, cli: Path) -> list[dict[str, object]]:
+    from tokenizers import Tokenizer
+
+    capacity = 1024
+    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    rows = []
+    for count in (0, 8, 20, 43, 66, 88):
+        prompt = REFERENCE_USER_PROMPT
+        if count:
+            records = "".join(f"Station {i:03d} is in zone {i % 7 + 1}.\n" for i in range(1, count + 1))
+            station = "042" if count >= 42 else "004"
+            prompt = records + f"Which zone is station {station} in? Give the answer in one sentence."
+        chat = (
+            f"<|im_start|>system\n{CLI_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        )
+        tokens = len(tokenizer.encode(chat).ids)
+        plan = values(run(cli, "inspect", model_dir, capacity, "--prompt-tokens", tokens))
+        peak = int(plan["planned_peak_cpu_buffer_bytes"])
+        budget = (peak + 2**20 - 1) // 2**20
+        command = [cli, "generate", model_dir, prompt, str(capacity - tokens + 1), "--peak-mib"]
+        rejected = subprocess.run([*command, str(budget - 1)], capture_output=True, text=True)
+        if rejected.returncode != 1 or "CpuBuffer peak budget exceeded" not in rejected.stderr:
+            raise RuntimeError(f"Expected peak budget rejection at {tokens} prompt tokens")
+
+        output, rss = run_measured(*command, budget)
+        actual = values(output)
+        persistent = int(actual["persistent_bytes"])
+        measured = int(actual["prefill_peak_cpu_buffer_bytes"]) - persistent
+        if (
+            int(actual["prompt_tokens"]) != tokens
+            or actual["kv_dtype"] != "bfloat16"
+            or persistent != int(plan["persistent_bytes"])
+            or measured != int(plan["prefill_temp_bytes"])
+            or int(actual["peak_cpu_buffer_bytes"]) != peak
+        ):
+            raise RuntimeError(f"Qwen memory plan mismatch at {tokens} prompt tokens")
+        rows.append({
+            "prompt_tokens": tokens,
+            "context_tokens": capacity,
+            "persistent_bytes": persistent,
+            "planned_prefill_temp_bytes": int(plan["prefill_temp_bytes"]),
+            "measured_prefill_temp_bytes": measured,
+            "planned_peak_cpu_buffer_bytes": peak,
+            "peak_cpu_buffer_bytes": int(actual["peak_cpu_buffer_bytes"]),
+            "peak_rss_bytes": rss,
+            "peak_budget_mib": budget,
+        })
+        print(f"{tokens} prompt tokens, {measured} temporary bytes, {budget} MiB budget accepted")
+    return rows
+
+
+def compare_kv(
+    model_dir: Path, build_dir: Path, runs: int, output_dir: Path, copy_dirs: list[Path]
+) -> None:
+    cli = build_dir / "tinyinfer"
+    checker = build_dir / "check_qwen_model"
+    modes = ("fp32", "bf16")
+    layers = []
+    for mode in modes:
+        metrics, summary = check_layers(model_dir, checker, "--kv", mode)
+        layers.extend({"kv": mode, **row} for row in metrics)
+        print(f"{mode}: {summary['matched_tokens']}/{summary['generated_tokens']} reference tokens matched")
+
+    prompt = REFERENCE_USER_PROMPT
+    prompt_tokens = int(values(run(cli, "generate", model_dir, prompt, 1))["prompt_tokens"])
+    rows = []
+    for capacity in (1024, 8192, 32768):
+        # Alternate run order for timing. Larger reservations only measure storage.
+        for index in range(runs if capacity == 1024 else 1):
+            order = modes if index % 2 == 0 else reversed(modes)
+            for mode in order:
+                plan = values(run(cli, "inspect", model_dir, capacity, "--kv", mode))
+                output, rss = run_measured(
+                    cli, "generate", model_dir, prompt, capacity - prompt_tokens + 1, "--kv", mode
+                )
+                measured = values(output)
+                for field in ("kv_dtype", "kv_cache_bytes", "persistent_bytes"):
+                    if plan[field] != measured[field]:
+                        raise RuntimeError(f"{mode} at {capacity} tokens: {field} differs from plan")
+                generated = int(measured["generated_tokens"])
+                steps = generated - 1
+                rows.append({
+                    "kv": mode,
+                    "context_tokens": capacity,
+                    "run": index + 1,
+                    "prompt_tokens": prompt_tokens,
+                    "generated_tokens": generated,
+                    "kv_cache_bytes": int(measured["kv_cache_bytes"]),
+                    "persistent_bytes": int(measured["persistent_bytes"]),
+                    "peak_cpu_buffer_bytes": int(measured["peak_cpu_buffer_bytes"]),
+                    "peak_rss_bytes": rss,
+                    "decode_ms_per_token": float(measured["decode_ms"]) / steps if steps else None,
+                    "text": output.split("\n\n", 1)[0].strip(),
+                })
+
+    write_csv(output_dir / "qwen_kv_precision.csv", rows)
+    write_csv(output_dir / "qwen_kv_layers.csv", layers)
+    for mode in modes:
+        times = [
+            row["decode_ms_per_token"] for row in rows
+            if row["kv"] == mode and row["context_tokens"] == 1024
+        ]
+        if all(times):
+            print(f"{mode}: median Decode {median(times):.2f} ms/token over {runs} runs")
+    style()
+    plot_kv_precision(rows, layers, output_dir / "figures", copy_dirs)
+
+
 def eval_benchmarks(build_dir: Path) -> dict[str, object]:
     kv_cache = csv_output(run(build_dir / "bench_kv_cache"))
     paged_output = run(build_dir / "bench_paged_kv_cache")
@@ -547,7 +673,12 @@ def save(
     outputs = []
     for suffix, options in (("png", {"dpi": 200}), ("svg", {})):
         path = figure_dir / f"{name}.{suffix}"
-        figure.savefig(path, bbox_inches="tight", **options)
+        if suffix == "svg":
+            svg = io.StringIO()
+            figure.savefig(svg, format="svg", bbox_inches="tight")
+            path.write_text(svg.getvalue().replace(" \n", "\n"), encoding="utf-8")
+        else:
+            figure.savefig(path, bbox_inches="tight", **options)
         outputs.append(path)
     plt.close(figure)
 
@@ -786,6 +917,70 @@ def plot_qwen_memory(
     save(figure, "qwen_memory_scaling", figure_dir, copy_dirs)
 
 
+def plot_prefill(
+    rows: list[dict[str, object]], figure_dir: Path, copy_dirs: list[Path]
+) -> None:
+    figure, (temp, peak) = plt.subplots(1, 2, figsize=(11.2, 4.4))
+    tokens = [int(row["prompt_tokens"]) for row in rows]
+    mib = 2**20
+    figure.suptitle("Qwen2.5-0.5B  ·  1,024 BF16 KV slots", fontsize=15, weight="bold")
+    for axis, field, title in (
+        (temp, "prefill_temp_bytes", "Prefill workspace"),
+        (peak, "peak_cpu_buffer_bytes", "Request peak"),
+    ):
+        planned = [int(row["planned_" + field]) / mib for row in rows]
+        actual = "measured_" + field if axis is temp else field
+        measured = [int(row[actual]) / mib for row in rows]
+        axis.plot(tokens, planned, color=COLORS[0], linewidth=2.3, label="Plan")
+        axis.scatter(tokens, measured, color="#0F766E", edgecolor="white", s=64, zorder=3, label="Measured")
+        axis.set(title=title, xlabel="Input tokens", ylabel="MiB")
+        axis.set_xticks(tokens)
+        axis.margins(x=0.07, y=0.14)
+    for x, row in zip(tokens, rows):
+        y = int(row["measured_prefill_temp_bytes"]) / mib
+        temp.annotate(f"{y:.2f}", (x, y), xytext=(0, 10), textcoords="offset points", ha="center")
+    temp.set_ylim(bottom=0)
+    peak.axhline(1024, linestyle="--", color="#B45309", label="1 GiB budget")
+    peak.axhline(int(rows[0]["persistent_bytes"]) / mib, linestyle=":", color="#475569", label="Weights + KV")
+    temp.legend(loc="upper left")
+    peak.legend(loc="lower right", facecolor="white", frameon=True)
+    save(figure, "qwen_prefill", figure_dir, copy_dirs)
+
+
+def plot_kv_precision(
+    rows: list[dict[str, object]], layers: list[dict[str, object]],
+    figure_dir: Path, copy_dirs: list[Path],
+) -> None:
+    figure, (storage, errors) = plt.subplots(1, 2, figsize=(11, 4.2))
+    capacities = sorted({row["context_tokens"] for row in rows})
+    x = np.arange(len(capacities))
+    for i, mode in enumerate(("fp32", "bf16")):
+        sizes = {r["context_tokens"]: r["kv_cache_bytes"] / 2**20 for r in rows if r["kv"] == mode}
+        bars = storage.bar(
+            x + (i - 0.5) * 0.36, [sizes[c] for c in capacities], width=0.36,
+            color=COLORS[i], label=mode.upper(),
+        )
+        storage.bar_label(bars, padding=3, fmt="%g")
+        by_layer = {}
+        for row in layers:
+            if row["kv"] == mode and row["phase"] != "prefill" and row["stage"].startswith("Layer "):
+                layer = int(row["stage"].split()[1])
+                by_layer.setdefault(layer, []).append(row["mean_abs_error"])
+        errors.semilogy(
+            list(by_layer), [np.mean(v) for v in by_layer.values()],
+            color=COLORS[i], marker="o", markersize=4, label=mode.upper(),
+        )
+
+    storage.set(title="Allocated KV cache", xlabel="Reserved token slots", ylabel="MiB")
+    storage.set_xticks(x, [f"{n:,}" for n in capacities])
+    storage.margins(y=0.14)
+    storage.legend(loc="upper left")
+    errors.set(title="Decode on reference prefixes", xlabel="Decoder layer", ylabel="Mean absolute error (log scale)")
+    errors.set_xticks([0, 4, 8, 12, 16, 20, 23])
+    errors.legend(ncols=2, loc="center left")
+    save(figure, "qwen_kv_precision", figure_dir, copy_dirs)
+
+
 def plot_benchmarks(
     result: dict[str, object],
     figure_dir: Path,
@@ -931,9 +1126,9 @@ def write_report(path: Path, result: dict[str, object]) -> None:
                 "- Fashion-MNIST quality is computed from the exported FP32 weights over the "
                 "official 10,000-image test split. One exported sample is also checked through "
                 "the C++ runtime.",
-                "- Qwen correctness compares prefill and cached-decode logits against the "
+                "- Qwen correctness uses FP32 KV and compares prefill and cached-decode logits against the "
                 "stored reference fixture and requires identical greedy tokens.",
-                "- Qwen memory points run in separate processes. Each run reserves the plotted "
+                "- Qwen generation and memory runs use BF16 KV. Each run reserves the plotted "
                 "context capacity, generates the same EOS-terminated response, and reports "
                 "CpuBuffer peak plus peak RSS from /usr/bin/time.",
                 "- Component benchmarks use their built-in warm-up and repeat policies. "
@@ -973,6 +1168,17 @@ def main() -> None:
     figure_dir.mkdir(parents=True, exist_ok=True)
     copy_dirs = [path.resolve() for path in args.copy_dir]
     build_dir = args.build_dir.resolve()
+
+    if args.compare_kv:
+        compare_kv(args.qwen_model.resolve(), build_dir, args.qwen_runs, output_dir, copy_dirs)
+        return
+
+    if args.prefill_memory:
+        rows = eval_prefill(args.qwen_model.resolve(), build_dir / "tinyinfer")
+        write_csv(output_dir / "qwen_prefill.csv", rows)
+        style()
+        plot_prefill(rows, figure_dir, copy_dirs)
+        return
 
     fashion = eval_fashion(
         args.fashion_model.resolve(),

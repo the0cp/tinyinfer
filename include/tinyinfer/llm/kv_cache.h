@@ -7,10 +7,13 @@
 
 namespace tinyinfer{
 
+inline constexpr DataType default_kv_dtype = DataType::BFloat16;
+
 struct KvCacheConfig{
     size_t max_tokens;
     size_t num_heads;
     size_t head_dim;
+    DataType dtype = default_kv_dtype;
 };
 
 class ContiguousKvCache{
@@ -31,17 +34,16 @@ public:
     size_t head_dim() const noexcept;
     size_t used_bytes() const noexcept;
     size_t allocated_bytes() const noexcept;
+    DataType dtype() const noexcept;
 
     std::span<const float> key(size_t token, size_t head) const;
     std::span<const float> value(size_t token, size_t head) const;
+    std::span<const BFloat16> bf16_key(size_t token, size_t head) const;
+    std::span<const BFloat16> bf16_value(size_t token, size_t head) const;
 
 private:
     size_t elements_per_token() const noexcept;
-    std::span<const float> head_view(
-        const Tensor& storage,
-        size_t token,
-        size_t head
-    ) const;
+    size_t head_offset(size_t token, size_t head) const;
 
     KvCacheConfig config_;
     Tensor keys_;

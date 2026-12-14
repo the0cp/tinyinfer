@@ -73,7 +73,7 @@ Tensor range_tensor(size_t tokens, size_t heads, size_t head_dim, float first){
 }
 
 void test_cache_append_and_clear(){
-    ContiguousKvCache cache({3, 2, 2});
+    ContiguousKvCache cache({3, 2, 2, DataType::Float32});
     Tensor keys({2, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8});
     Tensor values({2, 2, 2}, {8, 7, 6, 5, 4, 3, 2, 1});
 
@@ -90,12 +90,44 @@ void test_cache_append_and_clear(){
     expect_throw([&](){ (void)cache.key(0, 0); }, "token index");
 }
 
+void test_bf16_cache(){
+    ContiguousKvCache cache({3, 2, 3});
+    expect(cache.dtype() == DataType::BFloat16, "default KV storage");
+    const Tensor queries = range_tensor(3, 4, 3, 0.25f);
+    const Tensor keys = range_tensor(3, 2, 3, -0.65f);
+    const Tensor values = range_tensor(3, 2, 3, 1.35f);
+    const Tensor prefill = attention_prefill(
+        token_view(queries, 0, 2), token_view(keys, 0, 2), token_view(values, 0, 2), cache
+    );
+    const Tensor reference = causal_attention_reference(queries, keys, values);
+    expect_tensor_close(prefill, token_view(reference, 0, 2));
+    expect(cache.allocated_bytes() == 72 && cache.used_bytes() == 48, "BF16 cache storage");
+    expect(cache.bf16_key(1, 1)[0].bits == BFloat16::from_float(keys.data()[9]).bits, "BF16 key");
+    expect(cache.bf16_value(1, 1)[2].bits == BFloat16::from_float(values.data()[11]).bits, "BF16 value");
+
+    const Tensor decoded = attention_decode(
+        token_view(queries, 2, 1), token_view(keys, 2, 1), token_view(values, 2, 1), cache
+    );
+    Tensor rounded_keys = keys.clone();
+    Tensor rounded_values = values.clone();
+    for(size_t i = 0; i < keys.numel(); i++){
+        rounded_keys.data()[i] = BFloat16::from_float(keys.data()[i]).to_float();
+        rounded_values.data()[i] = BFloat16::from_float(values.data()[i]).to_float();
+    }
+    const Tensor rounded = causal_attention_reference(queries, rounded_keys, rounded_values);
+    expect_tensor_close(decoded, token_view(rounded, 2, 1));
+    expect(cache.used_bytes() == cache.allocated_bytes(), "BF16 cache full");
+    cache.clear();
+    expect(cache.used_bytes() == 0 && cache.allocated_bytes() == 72, "BF16 clear retains storage");
+    expect_throw([&](){ (void)cache.bf16_key(0, 0); }, "token index");
+}
+
 void test_cache_validation_and_transactional_overflow(){
     expect_throw([](){ ContiguousKvCache({0, 1, 1}); }, "max_tokens");
     expect_throw([](){ ContiguousKvCache({1, 0, 1}); }, "num_heads");
     expect_throw([](){ ContiguousKvCache({1, 1, 0}); }, "head_dim");
 
-    ContiguousKvCache cache({2, 1, 2});
+    ContiguousKvCache cache({2, 1, 2, DataType::Float32});
     Tensor first({1, 1, 2}, {1, 2});
     cache.append(first, first);
 
@@ -149,7 +181,7 @@ void test_mha_gqa_and_mqa_prefill_decode(){
         const Tensor values = range_tensor(tokens, kv_heads, head_dim, 2.25f);
         const Tensor reference = causal_attention_reference(queries, keys, values);
 
-        ContiguousKvCache cache({tokens, kv_heads, head_dim});
+        ContiguousKvCache cache({tokens, kv_heads, head_dim, DataType::Float32});
         const Tensor prefill = attention_prefill(
             token_view(queries, 0, 3),
             token_view(keys, 0, 3),
@@ -295,6 +327,7 @@ void test_attention_phase_contracts(){
 
 int main(){
     test_cache_append_and_clear();
+    test_bf16_cache();
     test_cache_validation_and_transactional_overflow();
     test_reference_attention_known_values();
     test_grouped_query_head_mapping();

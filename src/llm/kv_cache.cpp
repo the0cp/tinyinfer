@@ -1,5 +1,6 @@
 #include <tinyinfer/llm/kv_cache.h>
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,13 @@ KvCacheConfig validated_config(KvCacheConfig config){
         throw std::invalid_argument("KV cache head_dim must be positive.");
     }
     return config;
+}
+
+Tensor cache_storage(const KvCacheConfig& config){
+    const Shape shape{config.max_tokens, config.num_heads, config.head_dim};
+    Tensor storage(make_cpu_buffer(tensor_bytes(shape, config.dtype)), 0, shape, config.dtype);
+    storage.fill(0.0f);
+    return storage;
 }
 
 void validate_append_tensor(
@@ -50,8 +58,8 @@ void validate_append_tensor(
 
 ContiguousKvCache::ContiguousKvCache(KvCacheConfig config)
     : config_(validated_config(config)),
-      keys_(Shape{config_.max_tokens, config_.num_heads, config_.head_dim}),
-      values_(Shape{config_.max_tokens, config_.num_heads, config_.head_dim}){}
+      keys_(cache_storage(config_)),
+      values_(cache_storage(config_)){}
 
 void ContiguousKvCache::append(const Tensor& keys, const Tensor& values){
     validate_append_tensor(keys, config_, "keys");
@@ -67,16 +75,20 @@ void ContiguousKvCache::append(const Tensor& keys, const Tensor& values){
     }
 
     const size_t destination_offset = size_tokens_ * elements_per_token();
-    std::memcpy(
-        keys_.data() + destination_offset,
-        keys.data(),
-        keys.size_bytes()
-    );
-    std::memcpy(
-        values_.data() + destination_offset,
-        values.data(),
-        values.size_bytes()
-    );
+    if(config_.dtype == DataType::BFloat16){
+        const size_t count = keys.numel();
+        std::transform(
+            keys.data(), keys.data() + count,
+            keys_.bfloat16_data() + destination_offset, BFloat16::from_float
+        );
+        std::transform(
+            values.data(), values.data() + count,
+            values_.bfloat16_data() + destination_offset, BFloat16::from_float
+        );
+    }else{
+        std::memcpy(keys_.data() + destination_offset, keys.data(), keys.size_bytes());
+        std::memcpy(values_.data() + destination_offset, values.data(), values.size_bytes());
+    }
     size_tokens_ += incoming_tokens;
 }
 
@@ -101,30 +113,38 @@ size_t ContiguousKvCache::head_dim() const noexcept{
 }
 
 size_t ContiguousKvCache::used_bytes() const noexcept{
-    return 2 * size_tokens_ * elements_per_token() * sizeof(float);
+    return 2 * size_tokens_ * elements_per_token() * element_size(config_.dtype);
 }
 
 size_t ContiguousKvCache::allocated_bytes() const noexcept{
     return keys_.size_bytes() + values_.size_bytes();
 }
 
+DataType ContiguousKvCache::dtype() const noexcept{
+    return config_.dtype;
+}
+
 std::span<const float> ContiguousKvCache::key(size_t token, size_t head) const{
-    return head_view(keys_, token, head);
+    return {keys_.data() + head_offset(token, head), config_.head_dim};
 }
 
 std::span<const float> ContiguousKvCache::value(size_t token, size_t head) const{
-    return head_view(values_, token, head);
+    return {values_.data() + head_offset(token, head), config_.head_dim};
+}
+
+std::span<const BFloat16> ContiguousKvCache::bf16_key(size_t token, size_t head) const{
+    return {keys_.bfloat16_data() + head_offset(token, head), config_.head_dim};
+}
+
+std::span<const BFloat16> ContiguousKvCache::bf16_value(size_t token, size_t head) const{
+    return {values_.bfloat16_data() + head_offset(token, head), config_.head_dim};
 }
 
 size_t ContiguousKvCache::elements_per_token() const noexcept{
     return config_.num_heads * config_.head_dim;
 }
 
-std::span<const float> ContiguousKvCache::head_view(
-    const Tensor& storage,
-    size_t token,
-    size_t head
-) const{
+size_t ContiguousKvCache::head_offset(size_t token, size_t head) const{
     if(token >= size_tokens_){
         throw std::out_of_range("KV cache token index is out of range.");
     }
@@ -132,8 +152,7 @@ std::span<const float> ContiguousKvCache::head_view(
         throw std::out_of_range("KV cache head index is out of range.");
     }
 
-    const size_t offset = token * elements_per_token() + head * config_.head_dim;
-    return {storage.data() + offset, config_.head_dim};
+    return token * elements_per_token() + head * config_.head_dim;
 }
 
 }

@@ -46,20 +46,27 @@ struct Qwen2Model{
 struct Qwen2MemoryPlan{
     size_t weight_bytes;
     size_t kv_cache_bytes;
+    size_t prefill_temp_bytes = 0;
+    size_t decode_temp_bytes = 0;
 
     size_t persistent_bytes() const noexcept;
+    size_t peak_bytes() const;
 };
 
+// Omit the prompt length for a weights-and-KV-only plan.
 Qwen2MemoryPlan plan_qwen2_memory(
     const Qwen2Config& config,
     size_t weight_bytes,
-    size_t max_tokens
+    size_t max_tokens,
+    DataType kv_dtype = default_kv_dtype,
+    size_t prompt_tokens = 0
 );
 // Covers weights and KV cache only; zero means one token does not fit.
 size_t fit_qwen2_context(
     const Qwen2Config& config,
     size_t weight_bytes,
-    size_t persistent_budget_bytes
+    size_t persistent_budget_bytes,
+    DataType kv_dtype = default_kv_dtype
 );
 
 Qwen2ModelInfo inspect_qwen2_model(const std::filesystem::path& manifest_path);
@@ -67,7 +74,7 @@ Qwen2Model load_qwen2_model(const std::filesystem::path& manifest_path);
 
 class Qwen2Decoder{
 public:
-    Qwen2Decoder(Qwen2Model model, size_t max_tokens, size_t num_threads = 1);
+    Qwen2Decoder(Qwen2Model model, size_t max_tokens, size_t num_threads = 1, DataType kv_dtype = default_kv_dtype);
 
     Qwen2Decoder(const Qwen2Decoder&) = delete;
     Qwen2Decoder& operator=(const Qwen2Decoder&) = delete;

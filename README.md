@@ -11,7 +11,7 @@ A lightweight C++20 CPU inference runtime for graph and generative workloads.
 | Graph runtime | Graph validation, optimization, execution plans, kernel selection and sequential/parallel execution |
 | Memory and profiling | Activation reuse, per-run arenas, Qwen memory planning, allocation metrics and Chrome trace export |
 | LLM | Qwen2.5 decoder, GQA/MQA, RoPE, Prefill, cached Decode and greedy generation |
-| KV cache | Contiguous cache, paged cache and full-block prefix sharing |
+| KV cache | FP32 or BF16 contiguous cache, paged cache and full-block prefix sharing |
 | Tokenizer | Hugging Face `tokenizer.json` through [`mlc-ai/tokenizers-cpp`](https://github.com/mlc-ai/tokenizers-cpp) submodule|
 
 Graph and generative inference share Tensor, Buffer, CPU operators and the threading foundation.
@@ -98,27 +98,24 @@ Generation needs `model.tiq`, `weights.bin` and `tokenizer.json`. Model evaluati
 
 ## Plan Qwen memory
 
-Inspect the persistent memory required by a context capacity without loading the weights:
+`inspect`, `fit` and `generate` default to BF16 KV. Use `--kv fp32` for full-precision caching. Attention accumulates in FP32 in both modes.
+
+`inspect` reads the manifest and weight file size without loading weights. Give it the reserved capacity and optionally the actual input length including the chat template.
 
 ```bash
-./build-release/tinyinfer inspect models/qwen2.5-0.5b 1024
-```
-
-Or find the largest context that fits a persistent-memory budget in MiB:
-
-```bash
+./build-release/tinyinfer inspect models/qwen2.5-0.5b 1024 --prompt-tokens 1004
 ./build-release/tinyinfer fit models/qwen2.5-0.5b 1024
 ```
 
-Add `--persistent-mib` to check a request before loading weights. The optional token limit still defaults to 1024.
+With 1,024 BF16 slots, Qwen2.5-0.5B needs 954.29 MiB for weights and KV. Increasing the input from 28 to 1,004 tokens raises the planned CpuBuffer peak from **956.55 to 1,035.18 MiB**. The plan includes the larger of Prefill and Decode temporary storage.
+
+`fit` and `--persistent-mib` cover weights and KV only. A 1,024 MiB persistent budget fits 6,972 BF16 or 3,486 FP32 slots. Use `--peak-mib` to check the full request's planned CpuBuffer peak before loading weights.
 
 ```bash
-./build-release/tinyinfer generate models/qwen2.5-0.5b "Explain KV cache in one short sentence." 3 --persistent-mib 943
+./build-release/tinyinfer generate models/qwen2.5-0.5b "Explain KV cache in one short sentence." 997 --peak-mib 957
 ```
 
-This prompt uses 28 tokens. The budget fits 30 KV slots, enough for 3 new tokens because the final token is never fed back. Asking for 4 exits with an error and reports the maximum for this prompt.
-
-Persistent memory includes model weights and the FP32 KV cache. Runtime buffers, libraries, thread stacks and allocator overhead are not part of this budget; generation reports the CpuBuffer peak, and evaluation also measures process peak RSS.
+This reserves 28 + 997 − 1 = 1,024 slots. The last generated token is never fed back. A 956 MiB peak budget rejects this request. Compare `planned_peak_cpu_buffer_bytes` with `peak_cpu_buffer_bytes` after generation. Leave additional room for the tokenizer, libraries, thread stacks and allocator overhead when sizing process RSS.
 
 ## Run a graph
 
@@ -168,6 +165,14 @@ build/model-env/bin/python tools/evaluate.py
 
 ![Qwen per-layer mean error](benchmark/evaluation/figures/qwen_layer_mean_error.svg)
 
-![Qwen memory scaling](benchmark/evaluation/figures/qwen_memory_scaling.svg)
+The [original capacity sweep](benchmark/evaluation/figures/qwen_memory_scaling.svg) used FP32 KV. Run `build/model-env/bin/python tools/evaluate.py --prefill-memory` to vary the actual input at fixed BF16 capacity. All [six measured peaks](benchmark/evaluation/qwen_prefill.csv) matched the plan byte for byte.
+
+![Qwen Prefill and request peak memory](benchmark/evaluation/figures/qwen_prefill.svg)
+
+Run `build/model-env/bin/python tools/evaluate.py --compare-kv` for a separate [allocation and Decode comparison](benchmark/evaluation/qwen_kv_precision.csv) and [per-layer errors](benchmark/evaluation/qwen_kv_layers.csv). Peak RSS measurement requires GNU `time`.
+
+At 32,768 reserved slots, KV storage fell from 768 to 384 MiB. Both modes matched all 24 greedy predictions on one reference sequence, although BF16 increased mean absolute Decode logit error from 0.0000233 to 0.0137. The capacity sweep measures allocation with a short prompt. Long-context throughput requires a separate test.
+
+![Qwen KV storage and per-layer Decode error](benchmark/evaluation/figures/qwen_kv_precision.svg)
 
 ![KV cache speedup](benchmark/evaluation/figures/kv_cache_speedup.svg)

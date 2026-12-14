@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cmath>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -22,6 +23,17 @@ namespace tinyinfer{
 namespace{
 
 constexpr size_t weight_alignment = 64;
+
+size_t sum_bytes(std::initializer_list<size_t> sizes){
+    size_t total = 0;
+    for(size_t bytes : sizes){
+        if(bytes > std::numeric_limits<size_t>::max() - total){
+            throw std::overflow_error("Qwen2 memory size overflows size_t.");
+        }
+        total += bytes;
+    }
+    return total;
+}
 
 struct ScalarValue{
     std::string text;
@@ -680,19 +692,26 @@ size_t Qwen2MemoryPlan::persistent_bytes() const noexcept{
     return weight_bytes + kv_cache_bytes;
 }
 
+size_t Qwen2MemoryPlan::peak_bytes() const{
+    return sum_bytes({persistent_bytes(), std::max(prefill_temp_bytes, decode_temp_bytes)});
+}
+
 Qwen2MemoryPlan plan_qwen2_memory(
     const Qwen2Config& config,
     size_t weight_bytes,
-    size_t max_tokens
+    size_t max_tokens,
+    DataType kv_dtype,
+    size_t prompt_tokens
 ){
     if(weight_bytes == 0){
         throw std::invalid_argument("Qwen2 weights must not be empty.");
     }
-    if(max_tokens == 0 || max_tokens > config.max_position_embeddings){
+    if(max_tokens == 0 || max_tokens > config.max_position_embeddings || prompt_tokens > max_tokens){
         throw std::invalid_argument("Qwen2 memory plan capacity is invalid.");
     }
     if(
         config.num_layers == 0 || config.block.hidden_size == 0 ||
+        config.block.intermediate_size == 0 || config.vocab_size == 0 ||
         config.block.query_heads == 0 || config.block.kv_heads == 0 ||
         config.block.hidden_size % config.block.query_heads != 0 ||
         config.block.query_heads % config.block.kv_heads != 0
@@ -700,37 +719,50 @@ Qwen2MemoryPlan plan_qwen2_memory(
         throw std::invalid_argument("Qwen2 memory plan dimensions are invalid.");
     }
 
-    const size_t cache_bytes = tensor_bytes(
-        {
-            max_tokens,
-            config.block.kv_heads,
-            config.block.hidden_size / config.block.query_heads
-        },
-        DataType::Float32
-    );
-
-    size_t kv_cache_bytes = 0;
-    for(size_t layer = 0; layer < config.num_layers; layer++){
-        for(size_t copy = 0; copy < 2; copy++){
-            if(cache_bytes > std::numeric_limits<size_t>::max() - kv_cache_bytes){
-                throw std::overflow_error("Qwen2 KV cache size overflows size_t.");
-            }
-            kv_cache_bytes += cache_bytes;
-        }
-    }
+    const size_t hidden = config.block.hidden_size;
+    const size_t kv = config.block.kv_heads * (hidden / config.block.query_heads);
+    const size_t kv_cache_bytes = tensor_bytes({config.num_layers, 2, max_tokens, kv}, kv_dtype);
 
     if(weight_bytes > std::numeric_limits<size_t>::max() - kv_cache_bytes){
         throw std::overflow_error("Qwen2 persistent memory size overflows size_t.");
     }
-    return {weight_bytes, kv_cache_bytes};
+    Qwen2MemoryPlan plan{weight_bytes, kv_cache_bytes};
+    if(prompt_tokens == 0){
+        return plan;
+    }
+
+    const size_t logits = tensor_bytes({config.vocab_size});
+    const auto workspace = [&](size_t tokens){
+        // finish_block holds input, Q, attention, O, residual, norm, down, K/V and gate/up.
+        // SwiGLU and the final residual output do not overlap.
+        const size_t intermediate = config.block.intermediate_size;
+        const size_t block = sum_bytes({
+            tensor_bytes({tokens, 7, hidden}),
+            tensor_bytes({tokens, 2, kv}),
+            tensor_bytes({tokens, 2, intermediate}),
+            tensor_bytes({tokens, std::max(hidden, intermediate)})
+        });
+        // last_token_logits keeps the input and two single rows.
+        const size_t head = sum_bytes({
+            tensor_bytes({tokens, hidden}), tensor_bytes({2, hidden}), logits
+        });
+        return std::max(block, head);
+    };
+    plan.prefill_temp_bytes = workspace(prompt_tokens);
+    if(max_tokens > prompt_tokens){
+        // The caller still owns the previous logits during decode.
+        plan.decode_temp_bytes = sum_bytes({workspace(1), logits});
+    }
+    return plan;
 }
 
 size_t fit_qwen2_context(
     const Qwen2Config& config,
     size_t weight_bytes,
-    size_t persistent_budget_bytes
+    size_t persistent_budget_bytes,
+    DataType kv_dtype
 ){
-    const Qwen2MemoryPlan one_token = plan_qwen2_memory(config, weight_bytes, 1);
+    const Qwen2MemoryPlan one_token = plan_qwen2_memory(config, weight_bytes, 1, kv_dtype);
     if(persistent_budget_bytes < one_token.persistent_bytes()){
         return 0;
     }
@@ -738,7 +770,7 @@ size_t fit_qwen2_context(
     return std::min(config.max_position_embeddings, (persistent_budget_bytes - weight_bytes) / one_token.kv_cache_bytes);
 }
 
-Qwen2Decoder::Qwen2Decoder(Qwen2Model model, size_t max_tokens, size_t num_threads)
+Qwen2Decoder::Qwen2Decoder(Qwen2Model model, size_t max_tokens, size_t num_threads, DataType kv_dtype)
     : model_(std::move(model)), capacity_tokens_(max_tokens){
     validate_execution_model(model_);
     if(capacity_tokens_ == 0){
@@ -764,7 +796,8 @@ Qwen2Decoder::Qwen2Decoder(Qwen2Model model, size_t max_tokens, size_t num_threa
         caches_.emplace_back(KvCacheConfig{
             capacity_tokens_,
             model_.config.block.kv_heads,
-            head_dim
+            head_dim,
+            kv_dtype
         });
     }
 }

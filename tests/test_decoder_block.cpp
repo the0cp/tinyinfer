@@ -204,7 +204,7 @@ void test_block_matches_transformers_reference(){
     expect_tensor_close(full, expected, 2e-5f);
     expect(full_cache.size_tokens() == 3, "full prefill cache size");
 
-    ContiguousKvCache decode_cache({3, 1, 2});
+    ContiguousKvCache decode_cache({3, 1, 2, DataType::Float32});
     const Tensor prefix = decoder_block_prefill(
         token_view(input, 0, 2),
         config,

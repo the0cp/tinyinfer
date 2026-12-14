@@ -75,10 +75,19 @@ size_t kv_head_for_query(size_t query_head, const AttentionShape& shape) noexcep
     return query_head / queries_per_kv_head;
 }
 
-float dot_product(std::span<const float> left, std::span<const float> right){
+float as_float(float value) noexcept{
+    return value;
+}
+
+float as_float(BFloat16 value) noexcept{
+    return value.to_float();
+}
+
+template<typename T>
+float dot_product(std::span<const float> left, std::span<const T> right){
     float result = 0.0f;
     for(size_t i = 0; i < left.size(); i++){
-        result += left[i] * right[i];
+        result += left[i] * as_float(right[i]);
     }
     return result;
 }
@@ -103,11 +112,11 @@ void compute_head_attention(
         const float weight = std::exp(
             dot_product(query, key_at(token)) * scale - maximum
         );
-        const std::span<const float> value = value_at(token);
+        const auto value = value_at(token);
         denominator += weight;
 
         for(size_t element = 0; element < output.size(); element++){
-            output[element] += weight * value[element];
+            output[element] += weight * as_float(value[element]);
         }
     }
 
@@ -192,7 +201,7 @@ Tensor prefill_impl(
     return output;
 }
 
-template<typename Cache>
+template<DataType Dtype = DataType::Float32, typename Cache>
 Tensor decode_impl(
     const Tensor& query,
     const Tensor& key,
@@ -217,8 +226,20 @@ Tensor decode_impl(
             {query.data() + offset, row_size},
             cache.size_tokens(),
             scale,
-            [&](size_t token){ return cache.key(token, kv_head); },
-            [&](size_t token){ return cache.value(token, kv_head); },
+            [&](size_t token){
+                if constexpr(Dtype == DataType::BFloat16){
+                    return cache.bf16_key(token, kv_head);
+                }else{
+                    return cache.key(token, kv_head);
+                }
+            },
+            [&](size_t token){
+                if constexpr(Dtype == DataType::BFloat16){
+                    return cache.bf16_value(token, kv_head);
+                }else{
+                    return cache.value(token, kv_head);
+                }
+            },
             {output.data() + offset, row_size}
         );
     }
@@ -252,6 +273,9 @@ Tensor attention_decode(
     const Tensor& value,
     ContiguousKvCache& cache
 ){
+    if(cache.dtype() == DataType::BFloat16){
+        return decode_impl<DataType::BFloat16>(query, key, value, cache);
+    }
     return decode_impl(query, key, value, cache);
 }
 

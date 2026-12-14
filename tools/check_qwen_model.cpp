@@ -170,7 +170,8 @@ Metrics compare(
     const float* expected,
     size_t count,
     std::string_view stage,
-    std::string_view phase
+    std::string_view phase,
+    bool strict = true
 ){
     if(actual.numel() != count){
         throw std::runtime_error(
@@ -195,7 +196,7 @@ Metrics compare(
         if(
             !std::isfinite(actual_value) ||
             !std::isfinite(expected_value) ||
-            error > allowed
+            (strict && error > allowed)
         ){
             throw std::runtime_error(
                 std::string(stage) + " mismatch at " + std::string(phase) +
@@ -253,26 +254,30 @@ Tensor logits(const Tensor& normalized, const Qwen2Model& model, ThreadPool* poo
     return matmul_bt(last_hidden, model.token_embedding, pool);
 }
 
-void check_token(const Tensor& actual, int64_t expected, size_t step){
+bool check_token(const Tensor& actual, int64_t expected, size_t step, bool strict = true){
     const int64_t token = argmax(actual);
-    if(token != expected){
+    if(strict && token != expected){
         throw std::runtime_error(
             "Greedy token mismatch at step " + std::to_string(step) +
             ": actual=" + std::to_string(token) +
             ", expected=" + std::to_string(expected)
         );
     }
+    return token == expected;
 }
 
 }
 
 int main(int argc, char** argv){
-    if(argc != 4){
+    const bool has_kv = argc == 6 && std::string_view(argv[4]) == "--kv";
+    const std::string_view kv = has_kv ? argv[5] : "fp32";
+    if((argc != 4 && !has_kv) || (kv != "fp32" && kv != "bf16")){
         std::cerr
-            << "usage: check_qwen_model <model.tiq> <tokenizer.json> <model_case.bin>\n";
+            << "usage: check_qwen_model <model.tiq> <tokenizer.json> <model_case.bin> [--kv fp32|bf16]\n";
         return 2;
     }
 
+    const bool bf16 = kv == "bf16";
     try{
         const ModelCase test = load_case(argv[3]);
         const Qwen2Tokenizer tokenizer = load_qwen2_tokenizer(argv[2]);
@@ -311,7 +316,8 @@ int main(int argc, char** argv){
             caches.emplace_back(KvCacheConfig{
                 capacity,
                 model.config.block.kv_heads,
-                head_dim
+                head_dim,
+                bf16 ? DataType::BFloat16 : DataType::Float32
             });
         }
 
@@ -377,8 +383,9 @@ int main(int argc, char** argv){
                 "prefill"
             )
         );
-        check_token(output, test.generated.front(), 0);
+        size_t matches = check_token(output, test.generated.front(), 0);
 
+        // Replay the reference prefix even if BF16 changes a greedy prediction.
         const size_t layer_stride = test.layer_count * test.hidden_size;
         for(size_t step = 1; step < test.generated.size(); step++){
             const std::string phase = "decode_" + std::to_string(step);
@@ -414,7 +421,8 @@ int main(int argc, char** argv){
                         test.decode_layers.data() + offset,
                         test.hidden_size,
                         stage,
-                        phase
+                        phase,
+                        !bf16
                     )
                 );
             }
@@ -428,7 +436,8 @@ int main(int argc, char** argv){
                     test.decode_final.data() + (step - 1) * test.hidden_size,
                     test.hidden_size,
                     "Final RMSNorm",
-                    phase
+                    phase,
+                    !bf16
                 )
             );
             output = logits(normalized, model, pool.get());
@@ -440,19 +449,24 @@ int main(int argc, char** argv){
                     test.logits.data() + step * test.vocab_size,
                     test.vocab_size,
                     "Logits",
-                    phase
+                    phase,
+                    !bf16
                 )
             );
-            check_token(output, test.generated[step], step);
+            matches += check_token(output, test.generated[step], step, !bf16);
         }
 
         std::cout << "layer_metrics_end\n";
-        const std::string generated_text = tokenizer.decode(test.generated, true);
         std::cout << "prompt_tokens=" << test.prompt.size() << '\n'
                   << "generated_tokens=" << test.generated.size() << '\n'
                   << "decode_steps=" << test.generated.size() - 1 << '\n'
-                  << "generated_text=" << generated_text << '\n'
-                  << "cpu_threads=" << cpu_threads << '\n'
+                  << "matched_tokens=" << matches << '\n'
+                  << "cpu_threads=" << cpu_threads << '\n';
+        if(bf16){
+            std::cout << "BF16 KV measured on reference prefixes\n";
+            return 0;
+        }
+        std::cout << "generated_text=" << tokenizer.decode(test.generated, true) << '\n'
                   << "real Qwen2 generation and every layer match the reference\n";
         return 0;
     }catch(const std::exception& error){
