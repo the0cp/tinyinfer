@@ -91,6 +91,15 @@ void test_transformer_ops(){
     expect_close(activated.data()[1], 0.0f);
     expect_close(activated.data()[2], -4.0f / (1.0f + std::exp(-2.0f)));
 
+    Tensor scratch = gate.clone();
+    float* storage = scratch.data();
+    silu_mul_inplace(scratch, up);
+    expect(scratch.data() == storage, "SwiGLU reuses gate storage");
+    for(size_t i = 0; i < scratch.numel(); i++){
+        expect_close(scratch.data()[i], activated.data()[i]);
+    }
+    expect_throw([&](){ silu_mul_inplace(scratch, scratch); }, "overlap");
+
     const Tensor matrix({2, 2}, {1.0f, 2.0f, 3.0f, 4.0f});
     expect_tensor_close(linear(input, matrix), {7.0f, 10.0f, 9.0f, 10.0f});
     expect_throw([&](){ (void)rms_norm(input, Tensor({3}), 1e-6f); }, "shape");
@@ -231,6 +240,31 @@ void test_block_matches_transformers_reference(){
 
 }
 
+void test_tiled_prefill(){
+    const DecoderBlockConfig config{4, 8, 2, 1, 1e-6f, 10000.0f};
+    const DecoderBlockWeights weights = make_weights();
+    const size_t tokens = 2 * mlp_tile_rows + 1;
+    Tensor input({tokens, 4});
+    for(size_t i = 0; i < input.numel(); i++){
+        input.data()[i] = std::sin(static_cast<float>(i) * 0.1f);
+    }
+    const Tensor original = input.clone();
+    ContiguousKvCache batch({tokens, 1, 2, DataType::Float32});
+    ContiguousKvCache serial({tokens, 1, 2, DataType::Float32});
+    const Tensor actual = decoder_block_prefill(input, config, weights, batch);
+    for(size_t token = 0; token < tokens; token++){
+        const Tensor row = token_view(original, token, 1);
+        const Tensor expected = token == 0
+            ? decoder_block_prefill(row, config, weights, serial)
+            : decoder_block_decode(row, config, weights, serial);
+        for(size_t i = 0; i < config.hidden_size; i++){
+            const size_t offset = token * config.hidden_size + i;
+            expect_close(input.data()[offset], original.data()[offset], 0.0f);
+            expect_close(actual.data()[offset], expected.data()[i]);
+        }
+    }
+}
+
 void test_block_dispatches_large_projection_to_pool(){
     const DecoderBlockConfig config{256, 4096, 4, 1, 1e-6f, 10000.0f};
     DecoderBlockWeights weights{
@@ -356,6 +390,7 @@ int main(){
     test_transformer_ops();
     test_half_split_rope_layout();
     test_block_matches_transformers_reference();
+    test_tiled_prefill();
     test_block_dispatches_large_projection_to_pool();
     test_invalid_weights_do_not_mutate_cache();
     test_cache_preconditions_precede_projection();

@@ -34,5 +34,7 @@ void linear_out(
 void softmax_out(const Tensor& x, Tensor& out);
 Tensor rms_norm(const Tensor& x, const Tensor& weight, float epsilon);
 Tensor silu_mul(const Tensor& gate, const Tensor& up);
+// Overwrites gate. Its storage must be disjoint from up.
+void silu_mul_inplace(Tensor& gate, const Tensor& up);
 
 }

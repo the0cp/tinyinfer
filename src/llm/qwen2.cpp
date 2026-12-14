@@ -733,15 +733,10 @@ Qwen2MemoryPlan plan_qwen2_memory(
 
     const size_t logits = tensor_bytes({config.vocab_size});
     const auto workspace = [&](size_t tokens){
-        // finish_block holds input, Q, attention, O, residual, norm, down, K/V and gate/up.
-        // SwiGLU and the final residual output do not overlap.
-        const size_t intermediate = config.block.intermediate_size;
-        const size_t block = sum_bytes({
-            tensor_bytes({tokens, 7, hidden}),
-            tensor_bytes({tokens, 2, kv}),
-            tensor_bytes({tokens, 2, intermediate}),
-            tensor_bytes({tokens, std::max(hidden, intermediate)})
-        });
+        // Both phases hold four hidden-width tensors. K/V and the MLP tiles never overlap.
+        const size_t attention = tensor_bytes({tokens, 2, kv});
+        const size_t mlp = tensor_bytes({std::min(tokens, mlp_tile_rows), 2, config.block.intermediate_size});
+        const size_t block = sum_bytes({tensor_bytes({tokens, 4, hidden}), std::max(attention, mlp)});
         // last_token_logits keeps the input and two single rows.
         const size_t head = sum_bytes({
             tensor_bytes({tokens, hidden}), tensor_bytes({2, hidden}), logits

@@ -243,7 +243,7 @@ void test_request_peak(){
     const auto single = plan_qwen2_memory(info.config, info.weight_bytes, 1, default_kv_dtype, 1);
     const auto short_prompt = plan_qwen2_memory(info.config, info.weight_bytes, 8, default_kv_dtype, 1);
     const auto long_prompt = plan_qwen2_memory(info.config, info.weight_bytes, 8, DataType::Float32, 8);
-    const Qwen2Model model = load_qwen2_model(manifest);
+    Qwen2Model model = load_qwen2_model(manifest);
     const int64_t prompt[]{1, 2, 3, 4, 5, 6, 7, 8};
     {
         Qwen2Decoder decoder(model, 1);
@@ -263,6 +263,14 @@ void test_request_peak(){
         Qwen2Decoder decoder(model, 8, 1, DataType::Float32);
         (void)decoder.prefill(prompt);
         expect(cpu_buffer_stats().peak_bytes == long_prompt.peak_bytes(), "MLP peak");
+    }
+    // Exercise a partial MLP tile, then a sequence where attention sets the peak.
+    model.config.max_position_embeddings = 4 * mlp_tile_rows + 1;
+    for(size_t tokens : {mlp_tile_rows + 1, model.config.max_position_embeddings}){
+        const auto plan = plan_qwen2_memory(model.config, model.weight_bytes, tokens, default_kv_dtype, tokens);
+        Qwen2Decoder decoder(model, tokens);
+        (void)decoder.prefill(std::vector<int64_t>(tokens, 1));
+        expect(cpu_buffer_stats().peak_bytes == plan.peak_bytes(), "tiled Prefill peak");
     }
     std::filesystem::remove_all(manifest.parent_path());
 }

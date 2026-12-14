@@ -107,15 +107,15 @@ Generation needs `model.tiq`, `weights.bin` and `tokenizer.json`. Model evaluati
 ./build-release/tinyinfer fit models/qwen2.5-0.5b 1024
 ```
 
-With 1,024 BF16 slots, Qwen2.5-0.5B needs 954.29 MiB for weights and KV. Increasing the input from 28 to 1,004 tokens raises the planned CpuBuffer peak from **956.55 to 1,035.18 MiB**. The plan includes the larger of Prefill and Decode temporary storage.
+With 1,024 BF16 slots, Qwen2.5-0.5B needs 954.29 MiB for weights and KV. Increasing the input from 28 to 1,004 tokens raises the planned CpuBuffer peak from **955.71 to 970.39 MiB**. The plan includes the larger of Prefill and Decode temporary storage.
 
 `fit` and `--persistent-mib` cover weights and KV only. A 1,024 MiB persistent budget fits 6,972 BF16 or 3,486 FP32 slots. Use `--peak-mib` to check the full request's planned CpuBuffer peak before loading weights.
 
 ```bash
-./build-release/tinyinfer generate models/qwen2.5-0.5b "Explain KV cache in one short sentence." 997 --peak-mib 957
+./build-release/tinyinfer generate models/qwen2.5-0.5b "Explain KV cache in one short sentence." 997 --peak-mib 956
 ```
 
-This reserves 28 + 997 − 1 = 1,024 slots. The last generated token is never fed back. A 956 MiB peak budget rejects this request. Compare `planned_peak_cpu_buffer_bytes` with `peak_cpu_buffer_bytes` after generation. Leave additional room for the tokenizer, libraries, thread stacks and allocator overhead when sizing process RSS.
+This reserves 28 + 997 − 1 = 1,024 slots. The last generated token is never fed back. A 955 MiB peak budget rejects this request. Compare `planned_peak_cpu_buffer_bytes` with `peak_cpu_buffer_bytes` after generation. Leave additional room for the tokenizer, libraries, thread stacks and allocator overhead when sizing process RSS.
 
 ## Run a graph
 
@@ -165,7 +165,9 @@ build/model-env/bin/python tools/evaluate.py
 
 ![Qwen per-layer mean error](benchmark/evaluation/figures/qwen_layer_mean_error.svg)
 
-The [original capacity sweep](benchmark/evaluation/figures/qwen_memory_scaling.svg) used FP32 KV. Run `build/model-env/bin/python tools/evaluate.py --prefill-memory` to vary the actual input at fixed BF16 capacity. All [six measured peaks](benchmark/evaluation/qwen_prefill.csv) matched the plan byte for byte.
+The [original capacity sweep](benchmark/evaluation/figures/qwen_memory_scaling.svg) used FP32 KV. Run `build/model-env/bin/python tools/evaluate.py --prefill-memory` to vary the input at fixed BF16 capacity.
+
+Processing the MLP in 64-row tiles and reusing activation buffers cut Prefill workspace from [80.89 MiB](benchmark/evaluation/qwen_prefill_baseline.csv) to **16.10 MiB** at 1,004 input tokens. All [six measured CpuBuffer peaks](benchmark/evaluation/qwen_prefill.csv) matched the plan byte for byte.
 
 ![Qwen Prefill and request peak memory](benchmark/evaluation/figures/qwen_prefill.svg)
 

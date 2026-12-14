@@ -718,7 +718,9 @@ Tensor rms_norm(
     return out;
 }
 
-Tensor silu_mul(const Tensor& gate, const Tensor& up){
+namespace{
+
+void apply_silu_mul(const Tensor& gate, const Tensor& up, Tensor& out){
     if(gate.shape() != up.shape()){
         throw std::runtime_error("silu_mul input shape mismatch.");
     }
@@ -726,12 +728,27 @@ Tensor silu_mul(const Tensor& gate, const Tensor& up){
     require_input(gate, "silu_mul");
     require_input(up, "silu_mul");
 
-    Tensor out(gate.shape());
-    for(size_t i = 0; i < gate.numel(); i++){
-        const float value = gate.data()[i];
-        out.data()[i] = value / (1.0f + std::exp(-value)) * up.data()[i];
+    const size_t count = gate.numel();
+    const float* values = gate.data();
+    const float* factors = up.data();
+    float* result = out.data();
+    for(size_t i = 0; i < count; i++){
+        const float value = values[i];
+        result[i] = value / (1.0f + std::exp(-value)) * factors[i];
     }
+}
+
+}
+
+Tensor silu_mul(const Tensor& gate, const Tensor& up){
+    Tensor out(gate.shape());
+    apply_silu_mul(gate, up, out);
     return out;
+}
+
+void silu_mul_inplace(Tensor& gate, const Tensor& up){
+    require_disjoint_storage(gate, up, "silu_mul");
+    apply_silu_mul(gate, up, gate);
 }
 
 }

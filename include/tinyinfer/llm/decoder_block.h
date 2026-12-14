@@ -9,6 +9,8 @@ namespace tinyinfer{
 
 class ThreadPool;
 
+inline constexpr size_t mlp_tile_rows = 64;
+
 // causal decoder block with:
 // biased QKV projections, half-split RoPE, GQA, and SwiGLU.
 struct DecoderBlockConfig{

@@ -922,6 +922,8 @@ def plot_prefill(
 ) -> None:
     figure, (temp, peak) = plt.subplots(1, 2, figsize=(11.2, 4.4))
     tokens = [int(row["prompt_tokens"]) for row in rows]
+    baseline = ROOT / "benchmark/evaluation/qwen_prefill_baseline.csv"
+    before = csv_output(baseline.read_text(encoding="utf-8"))
     mib = 2**20
     figure.suptitle("Qwen2.5-0.5B  ·  1,024 BF16 KV slots", fontsize=15, weight="bold")
     for axis, field, title in (
@@ -931,19 +933,20 @@ def plot_prefill(
         planned = [int(row["planned_" + field]) / mib for row in rows]
         actual = "measured_" + field if axis is temp else field
         measured = [int(row[actual]) / mib for row in rows]
-        axis.plot(tokens, planned, color=COLORS[0], linewidth=2.3, label="Plan")
-        axis.scatter(tokens, measured, color="#0F766E", edgecolor="white", s=64, zorder=3, label="Measured")
+        previous = [int(row[actual]) / mib for row in before]
+        axis.plot([int(row["prompt_tokens"]) for row in before], previous,
+                  color="#64748B", marker="o", label="Before reuse")
+        axis.plot(tokens, planned, color=COLORS[0], linewidth=2.3, label="New plan")
+        axis.scatter(tokens, measured, color="#0F766E", edgecolor="white", s=64, zorder=3, label="After reuse")
         axis.set(title=title, xlabel="Input tokens", ylabel="MiB")
         axis.set_xticks(tokens)
         axis.margins(x=0.07, y=0.14)
-    for x, row in zip(tokens, rows):
-        y = int(row["measured_prefill_temp_bytes"]) / mib
-        temp.annotate(f"{y:.2f}", (x, y), xytext=(0, 10), textcoords="offset points", ha="center")
+        for x, y in ((int(before[-1]["prompt_tokens"]), previous[-1]), (tokens[-1], measured[-1])):
+            axis.annotate(f"{y:,.2f}", (x, y), xytext=(0, 10), textcoords="offset points", ha="center")
     temp.set_ylim(bottom=0)
     peak.axhline(1024, linestyle="--", color="#B45309", label="1 GiB budget")
-    peak.axhline(int(rows[0]["persistent_bytes"]) / mib, linestyle=":", color="#475569", label="Weights + KV")
     temp.legend(loc="upper left")
-    peak.legend(loc="lower right", facecolor="white", frameon=True)
+    peak.text(0.02, 1027, "1 GiB budget", color="#92400E", transform=peak.get_yaxis_transform())
     save(figure, "qwen_prefill", figure_dir, copy_dirs)
 
 

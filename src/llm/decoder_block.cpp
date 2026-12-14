@@ -144,26 +144,36 @@ size_t validate_execution(
     return head_dim;
 }
 
+ThreadPool* projection_pool(const Tensor& input, const Tensor& weight, ThreadPool* thread_pool){
+    return thread_pool != nullptr && prefer_threaded_linear(
+        input.shape()[0], input.shape()[1], weight.shape()[1], thread_pool->size()
+    ) ? thread_pool : nullptr;
+}
+
 Tensor project(
     const Tensor& input,
     const Tensor& weight,
     ThreadPool* thread_pool,
     const Tensor* bias = nullptr
 ){
-    ThreadPool* selected_pool = thread_pool != nullptr && prefer_threaded_linear(
-        input.shape()[0], input.shape()[1], weight.shape()[1], thread_pool->size()
-    ) ? thread_pool : nullptr;
-
-    return linear(input, weight, bias, selected_pool);
+    return linear(input, weight, bias, projection_pool(input, weight, thread_pool));
 }
 
 ThreadPool* block_thread_pool(ThreadPool* thread_pool){
     return thread_pool != nullptr && thread_pool->is_current_worker_thread() ? nullptr : thread_pool;
 }
 
+Tensor rows(const Tensor& tensor, size_t first, size_t count){
+    const size_t width = tensor.shape()[1];
+    return Tensor(
+        tensor.buffer(), tensor.byte_offset() + first * width * sizeof(float),
+        {count, width}
+    );
+}
+
 Tensor finish_block(
     const Tensor& hidden_states,
-    const Tensor& attention,
+    Tensor attention,
     const DecoderBlockConfig& config,
     const DecoderBlockWeights& weights,
     ThreadPool* thread_pool
@@ -172,55 +182,58 @@ Tensor finish_block(
     // [T, num_q_heads, head_dim] -> [T, hidden_size]
     // O = Concat(head_0, ..., head_n) * W_O
 
-    const Tensor attention_output = project(
-        attention.reshape({hidden_states.shape()[0], config.hidden_size}),
-        weights.o_weight,
-        thread_pool
-    );
+    const size_t tokens = hidden_states.shape()[0];
+    Tensor residual = attention.reshape({tokens, config.hidden_size});
+    Tensor attention_output = project(residual, weights.o_weight, thread_pool);
 
     // H1 = X + O: Preserves an identity path for information and gradients.
-    const Tensor attention_residual = add(hidden_states, attention_output);
+    add_out(hidden_states, attention_output, residual);
 
     // Pre-MLP normalization.
     // U = RMSNorm(H1)
-    const Tensor normalized = rms_norm(
-        attention_residual,
-        weights.post_attention_norm,
-        config.rms_norm_epsilon
-    );
+    Tensor normalized = rms_norm(residual, weights.post_attention_norm, config.rms_norm_epsilon);
 
-    // SwiGLU FFN
-    // F = SiLU(Gate) element-wise multiplied by Up
-    // SiLU(x) = x * sigmoid(x)
-    // F = SiLU(Gate) \odot Up
-    const Tensor gate = project(normalized, weights.gate_weight, thread_pool);
-    const Tensor up = project(normalized, weights.up_weight, thread_pool);
+    // MLP rows are independent. Reuse gate and up across tiles.
+    const size_t tile = std::min(tokens, mlp_tile_rows);
+    Tensor gate_buffer({tile, config.intermediate_size});
+    Tensor up_buffer({tile, config.intermediate_size});
+    for(size_t first = 0; first < tokens; first += tile){
+        const size_t count = std::min(tile, tokens - first);
+        const Tensor input = rows(normalized, first, count);
+        Tensor gate = rows(gate_buffer, 0, count);
+        Tensor up = rows(up_buffer, 0, count);
 
-    // Down projection
-    // D = F * W_down: [T, 4864] -> [T, 896]
-    const Tensor feed_forward = project(
-        silu_mul(gate, up),
-        weights.down_weight,
-        thread_pool
-    );
-    
+        // SwiGLU FFN
+        // F = SiLU(Gate) element-wise multiplied by Up
+        // SiLU(x) = x * sigmoid(x)
+        // F = SiLU(Gate) \odot Up
+        ThreadPool* pool = projection_pool(input, weights.gate_weight, thread_pool);
+        linear_out(input, weights.gate_weight, nullptr, gate, pool);
+        linear_out(input, weights.up_weight, nullptr, up, pool);
+        silu_mul_inplace(gate, up);
+
+        // Down projection reuses O after the attention residual.
+        // D = F * W_down: [T, 4864] -> [T, 896]
+        Tensor down = rows(attention_output, first, count);
+        linear_out(
+            gate, weights.down_weight, nullptr, down,
+            projection_pool(gate, weights.down_weight, thread_pool)
+        );
+    }
+
     // MLP residual connection
     // H_out = H1 + D: [T, hidden_size]
-    return add(attention_residual, feed_forward);
+    add_out(residual, attention_output, normalized);
+    return normalized;
 }
 
-struct Qkv{
-    Tensor queries;
-    Tensor keys;
-    Tensor values;
-};
-
-Qkv project_qkv(
+Tensor project_attention(
     const Tensor& hidden_states,
     const DecoderBlockConfig& config,
     const DecoderBlockWeights& weights,
     size_t head_dim,
-    size_t position_offset,
+    ContiguousKvCache& cache,
+    bool prefill,
     ThreadPool* thread_pool
 ){
     const Tensor normalized = rms_norm(
@@ -260,11 +273,12 @@ Qkv project_qkv(
 
     // Apply RoPE to Q and K before computing QK^T.
     // V remains unchanged because it carries the content
-    return {
-        rope_half_split(queries, position_offset, config.rope_theta),
-        rope_half_split(keys, position_offset, config.rope_theta),
-        std::move(values)
-    };
+    queries = rope_half_split(queries, cache.size_tokens(), config.rope_theta);
+    keys = rope_half_split(keys, cache.size_tokens(), config.rope_theta);
+    if(prefill){
+        return attention_prefill(queries, keys, values, cache);
+    }
+    return attention_decode(queries, keys, values, cache);
 }
 
 }
@@ -379,23 +393,11 @@ Tensor decoder_block_prefill(
 
     thread_pool = block_thread_pool(thread_pool);
 
-    const Qkv qkv = project_qkv(
-        hidden_states,
-        config,
-        weights,
-        head_dim,
-        0,
-        thread_pool
-    );
-    
-    const Tensor attention = attention_prefill(
-        qkv.queries,
-        qkv.keys,
-        qkv.values,
-        cache
+    Tensor attention = project_attention(
+        hidden_states, config, weights, head_dim, cache, true, thread_pool
     );
 
-    return finish_block(hidden_states, attention, config, weights, thread_pool);
+    return finish_block(hidden_states, std::move(attention), config, weights, thread_pool);
 }
 
 Tensor decoder_block_decode(
@@ -422,23 +424,11 @@ Tensor decoder_block_decode(
 
     thread_pool = block_thread_pool(thread_pool);
 
-    const Qkv qkv = project_qkv(
-        hidden_state,
-        config,
-        weights,
-        head_dim,
-        cache.size_tokens(),
-        thread_pool
+    Tensor attention = project_attention(
+        hidden_state, config, weights, head_dim, cache, false, thread_pool
     );
 
-    const Tensor attention = attention_decode(
-        qkv.queries,
-        qkv.keys,
-        qkv.values,
-        cache
-    );
-
-    return finish_block(hidden_state, attention, config, weights, thread_pool);
+    return finish_block(hidden_state, std::move(attention), config, weights, thread_pool);
 }
 
 }
