@@ -425,13 +425,18 @@ def eval_qwen_memory(model_dir: Path, tinyinfer: Path) -> list[dict[str, object]
     for context_tokens in contexts:
         planned = values(run(tinyinfer, "inspect", model_dir, context_tokens))
         max_new_tokens = context_tokens - prompt_tokens + 1
-        output, peak_rss_bytes = run_measured(
-            tinyinfer,
-            "generate",
-            model_dir,
-            REFERENCE_USER_PROMPT,
-            max_new_tokens,
-        )
+        persistent_bytes = int(planned["persistent_bytes"])
+        budget_mib = (persistent_bytes + 2**20 - 1) // 2**20
+        command = [tinyinfer, "generate", model_dir, REFERENCE_USER_PROMPT, str(max_new_tokens), "--persistent-mib"]
+
+        if budget_mib > 1:
+            rejected = subprocess.run(
+                [*command, str(budget_mib - 1)], capture_output=True, text=True
+            )
+            if rejected.returncode != 1 or "Persistent memory budget exceeded" not in rejected.stderr:
+                raise RuntimeError(f"Expected budget rejection at {context_tokens} tokens")
+
+        output, peak_rss_bytes = run_measured(*command, budget_mib)
         measured = values(output)
         current_text = output.split("\n\n", maxsplit=1)[0].strip()
         current_generated_tokens = int(measured["generated_tokens"])
@@ -453,7 +458,6 @@ def eval_qwen_memory(model_dir: Path, tinyinfer: Path) -> list[dict[str, object]
                     f"Qwen memory mismatch at {context_tokens} tokens: {field}"
                 )
 
-        persistent_bytes = int(planned["persistent_bytes"])
         peak_buffer_bytes = int(measured["peak_cpu_buffer_bytes"])
         rows.append(
             {

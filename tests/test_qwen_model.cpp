@@ -308,6 +308,7 @@ void test_memory_plan(){
 
     {
         const Qwen2Decoder decoder(model, 4);
+        expect(decoder.kv_cache_bytes() == plan.kv_cache_bytes, "decoder KV allocation matches the plan");
         expect(
             cpu_buffer_stats().live_bytes == plan.persistent_bytes(),
             "decoder storage matches the persistent memory plan"

@@ -110,6 +110,14 @@ Or find the largest context that fits a persistent-memory budget in MiB:
 ./build-release/tinyinfer fit models/qwen2.5-0.5b 1024
 ```
 
+Add `--persistent-mib` to check a request before loading weights. The optional token limit still defaults to 1024.
+
+```bash
+./build-release/tinyinfer generate models/qwen2.5-0.5b "Explain KV cache in one short sentence." 3 --persistent-mib 943
+```
+
+This prompt uses 28 tokens. The budget fits 30 KV slots, enough for 3 new tokens because the final token is never fed back. Asking for 4 exits with an error and reports the maximum for this prompt.
+
 Persistent memory includes model weights and the FP32 KV cache. Runtime buffers, libraries, thread stacks and allocator overhead are not part of this budget; generation reports the CpuBuffer peak, and evaluation also measures process peak RSS.
 
 ## Run a graph

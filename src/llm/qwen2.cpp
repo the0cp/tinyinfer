@@ -856,6 +856,14 @@ size_t Qwen2Decoder::capacity_tokens() const noexcept{
     return capacity_tokens_;
 }
 
+size_t Qwen2Decoder::kv_cache_bytes() const noexcept{
+    size_t bytes = 0;
+    for(const ContiguousKvCache& cache : caches_){
+        bytes += cache.allocated_bytes();
+    }
+    return bytes;
+}
+
 size_t Qwen2Decoder::num_threads() const noexcept{
     return thread_pool_ ? thread_pool_->size() : 1;
 }

@@ -81,6 +81,7 @@ public:
 
     size_t size_tokens() const noexcept;
     size_t capacity_tokens() const noexcept;
+    size_t kv_cache_bytes() const noexcept;
     size_t num_threads() const noexcept;
 
 private:
